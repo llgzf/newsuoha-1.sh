@@ -194,7 +194,8 @@ function setup_fixed_tunnel() {
     local env_dir="/etc/suoha_cf"
     local env_file="${env_dir}/tunnel.env"
 
-    # 支持通过环境变量直接传入新 VPS 的域名/Token/ID/凭证路径（真正的零交互多机部署）
+    # 支持通过环境变量直接传入新 VPS 的端口/域名/Token/ID/凭证路径（真正的零交互多机部署）
+    local env_port="${ARGO_PORT:-${port_argo_entry:-${FIXED_ARGO_PORT:-}}}"
     local env_domain="${CF_DOMAIN:-${FIXED_CF_DOMAIN:-}}"
     local env_token="${CF_TUNNEL_TOKEN:-${FIXED_CF_TUNNEL_TOKEN:-}}"
     local env_tid="${CF_TUNNEL_ID:-${FIXED_CF_TUNNEL_ID:-}}"
@@ -203,12 +204,14 @@ function setup_fixed_tunnel() {
     if [ -n "$env_domain" ] && [ -n "$env_token" ]; then
         mkdir -p "$env_dir"
         cat > "$env_file" <<EOF
+FIXED_ARGO_PORT="${env_port}"
 FIXED_CF_DOMAIN="${env_domain}"
 FIXED_CF_TUNNEL_TOKEN="${env_token}"
 FIXED_CF_TUNNEL_ID=""
 FIXED_CF_CRED_FILE=""
 EOF
         chmod 600 "$env_file"
+        FIXED_ARGO_PORT="$env_port"
         FIXED_CF_DOMAIN="$env_domain"
         FIXED_CF_TUNNEL_TOKEN="$env_token"
         FIXED_CF_TUNNEL_ID=""
@@ -219,12 +222,14 @@ EOF
     if [ -n "$env_domain" ] && [ -n "$env_tid" ] && [ -n "$env_cred" ] && [ -f "$env_cred" ]; then
         mkdir -p "$env_dir"
         cat > "$env_file" <<EOF
+FIXED_ARGO_PORT="${env_port}"
 FIXED_CF_DOMAIN="${env_domain}"
 FIXED_CF_TUNNEL_TOKEN=""
 FIXED_CF_TUNNEL_ID="${env_tid}"
 FIXED_CF_CRED_FILE="${env_cred}"
 EOF
         chmod 600 "$env_file"
+        FIXED_ARGO_PORT="$env_port"
         FIXED_CF_DOMAIN="$env_domain"
         FIXED_CF_TUNNEL_TOKEN=""
         FIXED_CF_TUNNEL_ID="$env_tid"
@@ -244,12 +249,14 @@ EOF
             /opt/suoha_quick/cloudflared-linux tunnel route dns "$auto_name" "$env_domain" >/dev/null 2>&1 || true
             mkdir -p "$env_dir"
             cat > "$env_file" <<EOF
+FIXED_ARGO_PORT="${env_port}"
 FIXED_CF_DOMAIN="${env_domain}"
 FIXED_CF_TUNNEL_TOKEN=""
 FIXED_CF_TUNNEL_ID="${auto_tid}"
 FIXED_CF_CRED_FILE="${auto_cred}"
 EOF
             chmod 600 "$env_file"
+            FIXED_ARGO_PORT="$env_port"
             FIXED_CF_DOMAIN="$env_domain"
             FIXED_CF_TUNNEL_TOKEN=""
             FIXED_CF_TUNNEL_ID="$auto_tid"
@@ -259,7 +266,9 @@ EOF
     fi
 
     if [ "$force_prompt" -eq 0 ] && [ -f "$env_file" ]; then
+        local saved_port="${env_port:-${FIXED_ARGO_PORT:-}}"
         source "$env_file"
+        [ -n "$saved_port" ] && FIXED_ARGO_PORT="$saved_port"
         if [ -n "$FIXED_CF_DOMAIN" ] && { [ -n "$FIXED_CF_TUNNEL_TOKEN" ] || { [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; }; }; then
             return 0
         fi
@@ -293,12 +302,14 @@ EOF
     if [ -n "$input_token" ]; then
         mkdir -p "$env_dir"
         cat > "$env_file" <<EOF
+FIXED_ARGO_PORT="${env_port}"
 FIXED_CF_DOMAIN="${input_domain}"
 FIXED_CF_TUNNEL_TOKEN="${input_token}"
 FIXED_CF_TUNNEL_ID=""
 FIXED_CF_CRED_FILE=""
 EOF
         chmod 600 "$env_file"
+        FIXED_ARGO_PORT="$env_port"
         FIXED_CF_DOMAIN="$input_domain"
         FIXED_CF_TUNNEL_TOKEN="$input_token"
         FIXED_CF_TUNNEL_ID=""
@@ -338,6 +349,7 @@ EOF
 
     mkdir -p "$env_dir"
     cat > "$env_file" <<EOF
+FIXED_ARGO_PORT="${env_port}"
 FIXED_CF_DOMAIN="${input_domain}"
 FIXED_CF_TUNNEL_TOKEN=""
 FIXED_CF_TUNNEL_ID="${input_tid}"
@@ -345,6 +357,7 @@ FIXED_CF_CRED_FILE="${input_cred}"
 EOF
     chmod 600 "$env_file"
 
+    FIXED_ARGO_PORT="$env_port"
     FIXED_CF_DOMAIN="$input_domain"
     FIXED_CF_TUNNEL_TOKEN=""
     FIXED_CF_TUNNEL_ID="$input_tid"
@@ -466,6 +479,7 @@ function quicktunnel_all_in_one() {
     FIXED_CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
     FIXED_CF_TUNNEL_ID="${CF_TUNNEL_ID:-}"
     FIXED_CF_CRED_FILE="${CF_CRED_FILE:-}"
+    FIXED_ARGO_PORT="${ARGO_PORT:-${port_argo_entry:-}}"
     setup_fixed_tunnel 0
 
     show_progress 1 "初始化运行环境并彻底清空旧进程与历史文件..."
@@ -685,7 +699,7 @@ function quicktunnel_all_in_one() {
     local ss_password
     ss_password=$(openssl rand -hex 12)
 
-    local port_argo_entry=$((RANDOM%10000+11000))
+    local port_argo_entry="${ARGO_PORT:-${FIXED_ARGO_PORT:-$((RANDOM%10000+11000))}}"
     local port_argo_vl=$((port_argo_entry+1))
     local port_argo_tr=$((port_argo_entry+2))
     local port_reality=$((RANDOM%10000+21000))
@@ -1158,15 +1172,8 @@ EOF
     fi
 
     local argo_domain=""
-    if [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_TOKEN" ]; then
-        show_progress 74 "正在通过 Token 启动固定 Argo 隧道 (${FIXED_CF_DOMAIN})..."
-        /opt/suoha_quick/cloudflared-linux tunnel --no-autoupdate --edge-ip-version "$ips" --protocol http2 run --token "${FIXED_CF_TUNNEL_TOKEN}" > /opt/suoha_quick/argo_main.log 2>&1 &
-        echo $! > /opt/suoha_quick/cf_main.pid
-        sleep 2
-        argo_domain="$FIXED_CF_DOMAIN"
-        show_progress 92 "固定 Argo 隧道启动成功: ${argo_domain}"
-    elif [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; then
-        show_progress 74 "正在启动固定 Argo 隧道 (${FIXED_CF_DOMAIN})..."
+    if [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; then
+        show_progress 74 "正在启动固定 Argo 隧道 (${FIXED_CF_DOMAIN} -> 127.0.0.1:${port_argo_entry})..."
         mkdir -p /etc/suoha_cf >/dev/null 2>&1
         cat > /etc/suoha_cf/config.yml <<EOF
 tunnel: ${FIXED_CF_TUNNEL_ID}
@@ -1178,6 +1185,13 @@ ingress:
   - service: http_status:404
 EOF
         /opt/suoha_quick/cloudflared-linux tunnel --config /etc/suoha_cf/config.yml --no-autoupdate --edge-ip-version "$ips" --protocol http2 run > /opt/suoha_quick/argo_main.log 2>&1 &
+        echo $! > /opt/suoha_quick/cf_main.pid
+        sleep 2
+        argo_domain="$FIXED_CF_DOMAIN"
+        show_progress 92 "固定 Argo 隧道启动成功: ${argo_domain}"
+    elif [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_TOKEN" ]; then
+        show_progress 74 "正在通过 Token 启动固定 Argo 隧道 (${FIXED_CF_DOMAIN})..."
+        /opt/suoha_quick/cloudflared-linux tunnel --no-autoupdate --edge-ip-version "$ips" --protocol http2 run --token "${FIXED_CF_TUNNEL_TOKEN}" > /opt/suoha_quick/argo_main.log 2>&1 &
         echo $! > /opt/suoha_quick/cf_main.pid
         sleep 2
         argo_domain="$FIXED_CF_DOMAIN"
@@ -1626,7 +1640,7 @@ clash://install-config?url=${clash_online_url}
 4. Clash / Mihomo 在线 YAML 直链:
 ${clash_online_url}
 
-快捷卸载命令: bash $(readlink -f "$0" 2>/dev/null || echo "$0") uninstall
+快捷卸载命令: bash -c "$(curl -fsSL https://raw.githubusercontent.com/llgzf/newsuoha-1.sh/refs/heads/main/suoha.sh)" -- uninstall
 =====================================================================
 EOF
 
