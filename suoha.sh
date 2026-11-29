@@ -194,9 +194,73 @@ function setup_fixed_tunnel() {
     local env_dir="/etc/suoha_cf"
     local env_file="${env_dir}/tunnel.env"
 
+    # 支持通过环境变量直接传入新 VPS 的域名/Token/ID/凭证路径（真正的零交互多机部署）
+    local env_domain="${CF_DOMAIN:-${FIXED_CF_DOMAIN:-}}"
+    local env_token="${CF_TUNNEL_TOKEN:-${FIXED_CF_TUNNEL_TOKEN:-}}"
+    local env_tid="${CF_TUNNEL_ID:-${FIXED_CF_TUNNEL_ID:-}}"
+    local env_cred="${CF_CRED_FILE:-${FIXED_CF_CRED_FILE:-}}"
+
+    if [ -n "$env_domain" ] && [ -n "$env_token" ]; then
+        mkdir -p "$env_dir"
+        cat > "$env_file" <<EOF
+FIXED_CF_DOMAIN="${env_domain}"
+FIXED_CF_TUNNEL_TOKEN="${env_token}"
+FIXED_CF_TUNNEL_ID=""
+FIXED_CF_CRED_FILE=""
+EOF
+        chmod 600 "$env_file"
+        FIXED_CF_DOMAIN="$env_domain"
+        FIXED_CF_TUNNEL_TOKEN="$env_token"
+        FIXED_CF_TUNNEL_ID=""
+        FIXED_CF_CRED_FILE=""
+        return 0
+    fi
+
+    if [ -n "$env_domain" ] && [ -n "$env_tid" ] && [ -n "$env_cred" ] && [ -f "$env_cred" ]; then
+        mkdir -p "$env_dir"
+        cat > "$env_file" <<EOF
+FIXED_CF_DOMAIN="${env_domain}"
+FIXED_CF_TUNNEL_TOKEN=""
+FIXED_CF_TUNNEL_ID="${env_tid}"
+FIXED_CF_CRED_FILE="${env_cred}"
+EOF
+        chmod 600 "$env_file"
+        FIXED_CF_DOMAIN="$env_domain"
+        FIXED_CF_TUNNEL_TOKEN=""
+        FIXED_CF_TUNNEL_ID="$env_tid"
+        FIXED_CF_CRED_FILE="$env_cred"
+        return 0
+    fi
+
+    # 若传入了新域名但未传 Token/ID，且本机已存在 cert.pem（已登录 CF 账号），自动创建隧道并绑定 DNS
+    if [ -n "$env_domain" ] && [ -f "/root/.cloudflared/cert.pem" ] && [ -x "/opt/suoha_quick/cloudflared-linux" ]; then
+        local auto_name="suoha-$(echo "$env_domain" | tr -c 'a-zA-Z0-9' '-' | cut -c1-24)"
+        local create_out
+        create_out=$(/opt/suoha_quick/cloudflared-linux tunnel create "$auto_name" 2>&1 || true)
+        local auto_tid
+        auto_tid=$(echo "$create_out" | grep -oE "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}" | head -n 1)
+        local auto_cred="/root/.cloudflared/${auto_tid}.json"
+        if [ -n "$auto_tid" ] && [ -f "$auto_cred" ]; then
+            /opt/suoha_quick/cloudflared-linux tunnel route dns "$auto_name" "$env_domain" >/dev/null 2>&1 || true
+            mkdir -p "$env_dir"
+            cat > "$env_file" <<EOF
+FIXED_CF_DOMAIN="${env_domain}"
+FIXED_CF_TUNNEL_TOKEN=""
+FIXED_CF_TUNNEL_ID="${auto_tid}"
+FIXED_CF_CRED_FILE="${auto_cred}"
+EOF
+            chmod 600 "$env_file"
+            FIXED_CF_DOMAIN="$env_domain"
+            FIXED_CF_TUNNEL_TOKEN=""
+            FIXED_CF_TUNNEL_ID="$auto_tid"
+            FIXED_CF_CRED_FILE="$auto_cred"
+            return 0
+        fi
+    fi
+
     if [ "$force_prompt" -eq 0 ] && [ -f "$env_file" ]; then
         source "$env_file"
-        if [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; then
+        if [ -n "$FIXED_CF_DOMAIN" ] && { [ -n "$FIXED_CF_TUNNEL_TOKEN" ] || { [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; }; }; then
             return 0
         fi
     fi
@@ -215,12 +279,32 @@ function setup_fixed_tunnel() {
         fi
     fi
 
-    echo -e "${CYAN}--- 配置 Cloudflare 固定隧道 (Named Tunnel) ---${NC}"
-    read -r -p "1. 请输入已绑定隧道的固定域名 (例如 hk.llg88.ccwu.cc): " input_domain
+    echo -e "${CYAN}--- 配置 Cloudflare 固定隧道 (Named Tunnel / Token) ---${NC}"
+    read -r -p "1. 请输入该 VPS 绑定的固定域名 (例如 jp.example.com): " input_domain
     input_domain=$(echo "$input_domain" | tr -d ' \n\r')
     if [ -z "$input_domain" ]; then
         echo -e "${RED}域名不能为空，已跳过固定隧道配置，回退为临时隧道。${NC}"
         return 1
+    fi
+
+    read -r -p "2. 请输入 Cloudflare Tunnel Token [若使用本地凭证/ID请直接回车]: " input_token
+    input_token=$(echo "$input_token" | tr -d ' \n\r')
+
+    if [ -n "$input_token" ]; then
+        mkdir -p "$env_dir"
+        cat > "$env_file" <<EOF
+FIXED_CF_DOMAIN="${input_domain}"
+FIXED_CF_TUNNEL_TOKEN="${input_token}"
+FIXED_CF_TUNNEL_ID=""
+FIXED_CF_CRED_FILE=""
+EOF
+        chmod 600 "$env_file"
+        FIXED_CF_DOMAIN="$input_domain"
+        FIXED_CF_TUNNEL_TOKEN="$input_token"
+        FIXED_CF_TUNNEL_ID=""
+        FIXED_CF_CRED_FILE=""
+        echo -e "${GREEN}固定隧道 Token 配置已保存至 ${env_file}！${NC}\n"
+        return 0
     fi
 
     local default_cred=""
@@ -232,35 +316,37 @@ function setup_fixed_tunnel() {
 
     local input_tid=""
     if [ -n "$default_tid" ]; then
-        read -r -p "2. 请输入隧道 ID [直接回车使用检测到的 ${default_tid}]: " input_tid
+        read -r -p "3. 请输入隧道 ID [直接回车使用检测到的 ${default_tid}]: " input_tid
         input_tid=$(echo "$input_tid" | tr -d ' \n\r')
         [ -z "$input_tid" ] && input_tid="$default_tid"
     else
-        read -r -p "2. 请输入隧道 ID (UUID 格式): " input_tid
+        read -r -p "3. 请输入隧道 ID (UUID 格式): " input_tid
         input_tid=$(echo "$input_tid" | tr -d ' \n\r')
     fi
 
     local default_cred_path="/root/.cloudflared/${input_tid}.json"
     local input_cred=""
-    read -r -p "3. 请输入凭证 JSON 路径 [直接回车默认 ${default_cred_path}]: " input_cred
+    read -r -p "4. 请输入凭证 JSON 路径 [直接回车默认 ${default_cred_path}]: " input_cred
     input_cred=$(echo "$input_cred" | tr -d ' \n\r')
     [ -z "$input_cred" ] && input_cred="$default_cred_path"
 
     if [ ! -f "$input_cred" ]; then
         echo -e "${RED}未找到凭证文件: ${input_cred}${NC}"
-        echo -e "${YELLOW}提示：请先运行 cloudflared-linux tunnel login && tunnel create 创建隧道，本次将回退为临时隧道。${NC}"
+        echo -e "${YELLOW}提示：可填入 Cloudflare Tunnel Token，或先运行 cloudflared-linux tunnel login && tunnel create 创建隧道。${NC}"
         return 1
     fi
 
     mkdir -p "$env_dir"
     cat > "$env_file" <<EOF
 FIXED_CF_DOMAIN="${input_domain}"
+FIXED_CF_TUNNEL_TOKEN=""
 FIXED_CF_TUNNEL_ID="${input_tid}"
 FIXED_CF_CRED_FILE="${input_cred}"
 EOF
     chmod 600 "$env_file"
 
     FIXED_CF_DOMAIN="$input_domain"
+    FIXED_CF_TUNNEL_TOKEN=""
     FIXED_CF_TUNNEL_ID="$input_tid"
     FIXED_CF_CRED_FILE="$input_cred"
     echo -e "${GREEN}固定隧道配置已保存至 ${env_file}！${NC}\n"
@@ -376,9 +462,10 @@ function quicktunnel_all_in_one() {
     echo -e "${GREEN}   一键全协议梭哈部署启动中 (14协议全栈 + 0-RTT + 4K内核调优)${NC}"
     echo -e "${CYAN}==================================================================${NC}\n"
 
-    FIXED_CF_DOMAIN=""
-    FIXED_CF_TUNNEL_ID=""
-    FIXED_CF_CRED_FILE=""
+    FIXED_CF_DOMAIN="${CF_DOMAIN:-}"
+    FIXED_CF_TUNNEL_TOKEN="${CF_TUNNEL_TOKEN:-}"
+    FIXED_CF_TUNNEL_ID="${CF_TUNNEL_ID:-}"
+    FIXED_CF_CRED_FILE="${CF_CRED_FILE:-}"
     setup_fixed_tunnel 0
 
     show_progress 1 "初始化运行环境并彻底清空旧进程与历史文件..."
@@ -1071,7 +1158,14 @@ EOF
     fi
 
     local argo_domain=""
-    if [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; then
+    if [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_TOKEN" ]; then
+        show_progress 74 "正在通过 Token 启动固定 Argo 隧道 (${FIXED_CF_DOMAIN})..."
+        /opt/suoha_quick/cloudflared-linux tunnel --no-autoupdate --edge-ip-version "$ips" --protocol http2 run --token "${FIXED_CF_TUNNEL_TOKEN}" > /opt/suoha_quick/argo_main.log 2>&1 &
+        echo $! > /opt/suoha_quick/cf_main.pid
+        sleep 2
+        argo_domain="$FIXED_CF_DOMAIN"
+        show_progress 92 "固定 Argo 隧道启动成功: ${argo_domain}"
+    elif [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; then
         show_progress 74 "正在启动固定 Argo 隧道 (${FIXED_CF_DOMAIN})..."
         mkdir -p /etc/suoha_cf >/dev/null 2>&1
         cat > /etc/suoha_cf/config.yml <<EOF
