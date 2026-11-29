@@ -1640,7 +1640,7 @@ clash://install-config?url=${clash_online_url}
 4. Clash / Mihomo 在线 YAML 直链:
 ${clash_online_url}
 
-快捷卸载命令: bash -c "$(curl -fsSL https://raw.githubusercontent.com/llgzf/newsuoha-1.sh/refs/heads/main/suoha.sh)" -- uninstall
+快捷卸载命令: bash -c "\$(curl -fsSL https://raw.githubusercontent.com/llgzf/newsuoha-1.sh/refs/heads/main/suoha.sh)" -- uninstall
 =====================================================================
 EOF
 
