@@ -189,6 +189,84 @@ function get_or_create_sub_port() {
     echo "$port"
 }
 
+function setup_fixed_tunnel() {
+    local force_prompt="${1:-0}"
+    local env_dir="/etc/suoha_cf"
+    local env_file="${env_dir}/tunnel.env"
+
+    if [ "$force_prompt" -eq 0 ] && [ -f "$env_file" ]; then
+        source "$env_file"
+        if [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; then
+            return 0
+        fi
+    fi
+
+    if [ "$force_prompt" -eq 0 ] && [ ! -t 0 ]; then
+        return 0
+    fi
+
+    local choice=""
+    if [ "$force_prompt" -eq 0 ]; then
+        echo -e "${YELLOW}检测到尚未配置 Cloudflare 固定隧道（默认 5 秒后自动使用临时隧道零交互部署）${NC}"
+        read -r -t 5 -p "是否现在配置固定隧道？[y/N] (5s内无操作自动跳过): " choice || true
+        echo ""
+        if [[ ! "$choice" =~ ^[Yy]$ ]]; then
+            return 0
+        fi
+    fi
+
+    echo -e "${CYAN}--- 配置 Cloudflare 固定隧道 (Named Tunnel) ---${NC}"
+    read -r -p "1. 请输入已绑定隧道的固定域名 (例如 hk.llg88.ccwu.cc): " input_domain
+    input_domain=$(echo "$input_domain" | tr -d ' \n\r')
+    if [ -z "$input_domain" ]; then
+        echo -e "${RED}域名不能为空，已跳过固定隧道配置，回退为临时隧道。${NC}"
+        return 1
+    fi
+
+    local default_cred=""
+    local default_tid=""
+    default_cred=$(find /root/.cloudflared -maxdepth 1 -type f -name "*.json" 2>/dev/null | head -n 1)
+    if [ -n "$default_cred" ]; then
+        default_tid=$(basename "$default_cred" .json)
+    fi
+
+    local input_tid=""
+    if [ -n "$default_tid" ]; then
+        read -r -p "2. 请输入隧道 ID [直接回车使用检测到的 ${default_tid}]: " input_tid
+        input_tid=$(echo "$input_tid" | tr -d ' \n\r')
+        [ -z "$input_tid" ] && input_tid="$default_tid"
+    else
+        read -r -p "2. 请输入隧道 ID (UUID 格式): " input_tid
+        input_tid=$(echo "$input_tid" | tr -d ' \n\r')
+    fi
+
+    local default_cred_path="/root/.cloudflared/${input_tid}.json"
+    local input_cred=""
+    read -r -p "3. 请输入凭证 JSON 路径 [直接回车默认 ${default_cred_path}]: " input_cred
+    input_cred=$(echo "$input_cred" | tr -d ' \n\r')
+    [ -z "$input_cred" ] && input_cred="$default_cred_path"
+
+    if [ ! -f "$input_cred" ]; then
+        echo -e "${RED}未找到凭证文件: ${input_cred}${NC}"
+        echo -e "${YELLOW}提示：请先运行 cloudflared-linux tunnel login && tunnel create 创建隧道，本次将回退为临时隧道。${NC}"
+        return 1
+    fi
+
+    mkdir -p "$env_dir"
+    cat > "$env_file" <<EOF
+FIXED_CF_DOMAIN="${input_domain}"
+FIXED_CF_TUNNEL_ID="${input_tid}"
+FIXED_CF_CRED_FILE="${input_cred}"
+EOF
+    chmod 600 "$env_file"
+
+    FIXED_CF_DOMAIN="$input_domain"
+    FIXED_CF_TUNNEL_ID="$input_tid"
+    FIXED_CF_CRED_FILE="$input_cred"
+    echo -e "${GREEN}固定隧道配置已保存至 ${env_file}！${NC}\n"
+    return 0
+}
+
 function safe_kill_pidfile() {
     local pid_file="$1"
     if [ -f "$pid_file" ]; then
@@ -287,11 +365,21 @@ if [ "$ACTION" == "uninstall" ]; then
     uninstall_all
 fi
 
+if [ "$ACTION" == "tunnel" ]; then
+    setup_fixed_tunnel 1
+    exit $?
+fi
+
 function quicktunnel_all_in_one() {
     clear
     echo -e "${CYAN}==================================================================${NC}"
     echo -e "${GREEN}   一键全协议梭哈部署启动中 (14协议全栈 + 0-RTT + 4K内核调优)${NC}"
     echo -e "${CYAN}==================================================================${NC}\n"
+
+    FIXED_CF_DOMAIN=""
+    FIXED_CF_TUNNEL_ID=""
+    FIXED_CF_CRED_FILE=""
+    setup_fixed_tunnel 0
 
     show_progress 1 "初始化运行环境并彻底清空旧进程与历史文件..."
     stop_all_services
@@ -982,40 +1070,59 @@ EOF
         node_tag="Suoha_Node"
     fi
 
-    show_progress 74 "正在申请 Argo 隧道 (VLESS /${urlpath_vless} + Trojan /${urlpath_trojan})..."
-    /opt/suoha_quick/cloudflared-linux tunnel --url "http://127.0.0.1:${port_argo_entry}" --no-autoupdate --edge-ip-version "$ips" --protocol http2 > /opt/suoha_quick/argo_main.log 2>&1 &
-    echo $! > /opt/suoha_quick/cf_main.pid
-
-    local wait_sec=0
     local argo_domain=""
-    while true; do
-        wait_sec=$((wait_sec+1))
-        argo_domain=$(grep -oE "https://[a-zA-Z0-9.-]+\.trycloudflare\.com" /opt/suoha_quick/argo_main.log 2>/dev/null | head -n 1 | awk -F// '{print $2}')
+    if [ -n "$FIXED_CF_DOMAIN" ] && [ -n "$FIXED_CF_TUNNEL_ID" ] && [ -f "$FIXED_CF_CRED_FILE" ]; then
+        show_progress 74 "正在启动固定 Argo 隧道 (${FIXED_CF_DOMAIN})..."
+        mkdir -p /etc/suoha_cf >/dev/null 2>&1
+        cat > /etc/suoha_cf/config.yml <<EOF
+tunnel: ${FIXED_CF_TUNNEL_ID}
+credentials-file: ${FIXED_CF_CRED_FILE}
 
-        if [ -n "$argo_domain" ]; then
-            rm -f /opt/suoha_quick/argo_main.log
-            show_progress 92 "Argo 单域名双路径隧道分配成功: ${argo_domain}"
-            break
-        fi
+ingress:
+  - hostname: ${FIXED_CF_DOMAIN}
+    service: http://127.0.0.1:${port_argo_entry}
+  - service: http_status:404
+EOF
+        /opt/suoha_quick/cloudflared-linux tunnel --config /etc/suoha_cf/config.yml --no-autoupdate --edge-ip-version "$ips" --protocol http2 run > /opt/suoha_quick/argo_main.log 2>&1 &
+        echo $! > /opt/suoha_quick/cf_main.pid
+        sleep 2
+        argo_domain="$FIXED_CF_DOMAIN"
+        show_progress 92 "固定 Argo 隧道启动成功: ${argo_domain}"
+    else
+        show_progress 74 "正在申请 Argo 隧道 (VLESS /${urlpath_vless} + Trojan /${urlpath_trojan})..."
+        /opt/suoha_quick/cloudflared-linux tunnel --url "http://127.0.0.1:${port_argo_entry}" --no-autoupdate --edge-ip-version "$ips" --protocol http2 > /opt/suoha_quick/argo_main.log 2>&1 &
+        echo $! > /opt/suoha_quick/cf_main.pid
 
-        local dynamic_pct=$((74 + wait_sec))
-        if [ $dynamic_pct -gt 91 ]; then
-            dynamic_pct=91
-        fi
-        show_progress $dynamic_pct "等待 Argo 分配双协议共用域名 [${wait_sec}s]..."
+        local wait_sec=0
+        while true; do
+            wait_sec=$((wait_sec+1))
+            argo_domain=$(grep -oE "https://[a-zA-Z0-9.-]+\.trycloudflare\.com" /opt/suoha_quick/argo_main.log 2>/dev/null | head -n 1 | awk -F// '{print $2}')
 
-        if [ $wait_sec -ge 25 ]; then
-            wait_sec=0
-            safe_kill_pidfile "/opt/suoha_quick/cf_main.pid"
-            rm -f /opt/suoha_quick/argo_main.log
-            show_progress 75 "Argo 获取超时，正在自动切换 QUIC 重连建立隧道..."
-            /opt/suoha_quick/cloudflared-linux tunnel --url "http://127.0.0.1:${port_argo_entry}" --no-autoupdate --edge-ip-version "$ips" --protocol quic > /opt/suoha_quick/argo_main.log 2>&1 &
-            echo $! > /opt/suoha_quick/cf_main.pid
-            sleep 2
-        else
-            sleep 1
-        fi
-    done
+            if [ -n "$argo_domain" ]; then
+                rm -f /opt/suoha_quick/argo_main.log
+                show_progress 92 "Argo 单域名双路径隧道分配成功: ${argo_domain}"
+                break
+            fi
+
+            local dynamic_pct=$((74 + wait_sec))
+            if [ $dynamic_pct -gt 91 ]; then
+                dynamic_pct=91
+            fi
+            show_progress $dynamic_pct "等待 Argo 分配双协议共用域名 [${wait_sec}s]..."
+
+            if [ $wait_sec -ge 25 ]; then
+                wait_sec=0
+                safe_kill_pidfile "/opt/suoha_quick/cf_main.pid"
+                rm -f /opt/suoha_quick/argo_main.log
+                show_progress 75 "Argo 获取超时，正在自动切换 QUIC 重连建立隧道..."
+                /opt/suoha_quick/cloudflared-linux tunnel --url "http://127.0.0.1:${port_argo_entry}" --no-autoupdate --edge-ip-version "$ips" --protocol quic > /opt/suoha_quick/argo_main.log 2>&1 &
+                echo $! > /opt/suoha_quick/cf_main.pid
+                sleep 2
+            else
+                sleep 1
+            fi
+        done
+    fi
 
     # 7. 生成全协议节点链接与 Clash / Mihomo 配置文件
     show_progress 95 "正在生成全协议 0-RTT URI 链接与 Clash/Mihomo 聚合配置..."
@@ -1391,7 +1498,7 @@ EOF
   ├─ Mieru (mita) 守护进程 : ${mieru_status}
   └─ Sudoku 守护进程       : ${sudoku_status}
 
-[单 Argo 共用域名]: ${argo_domain}
+[单 Argo 共用域名]: ${argo_domain} $([ -n "$FIXED_CF_DOMAIN" ] && echo "(固定隧道)" || echo "(临时隧道)")
   ├─ VLESS  WebSocket 路径: /${urlpath_vless}?ed=2048 (0-RTT)
   └─ Trojan WebSocket 路径: /${urlpath_trojan}?ed=2048 (0-RTT)
 
